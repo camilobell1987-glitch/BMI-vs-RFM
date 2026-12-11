@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""
+Creates a 'thymus_papers' folder (CT/, MRI/, CT_vs_MRI/) and collects the PDFs.
+
+- Open-access PDFs are downloaded automatically (via Unpaywall / Europe PMC).
+- Paywalled papers are opened in your web browser so you can download them
+  with your university login and save them into the matching folder.
+
+Run:  python3 get_thymus_papers.py            (Mac / Linux)
+      py get_thymus_papers.py                 (Windows)
+Optional: python3 get_thymus_papers.py /path/where/folder/should/go
+"""
+import json, os, sys, time, webbrowser, urllib.request, urllib.parse
+
+EMAIL = "your.email@university.ac.uk"   # Unpaywall asks for an email; any real address works
+
+PAPERS = [
+    # (subfolder, short file name, DOI or None, PMID or None, PMCID or None, landing page)
+    ("CT", "2026_Bernatz_Nature_thymic_health_consequences",
+     "10.1038/s41586-026-10242-y", None, None,
+     "https://aim.mgh.harvard.edu/content/thymac-heatlh"),
+    ("CT", "2016_Araki_EurRadiol_normal_thymus_Framingham",
+     None, "25925358", None,
+     "https://pubmed.ncbi.nlm.nih.gov/25925358/"),
+    ("CT", "2013_Ackman_Radiology_sex_difference_thymus_20-30y",
+     "10.1148/radiol.13121104", None, None,
+     "https://pubs.rsna.org/doi/abs/10.1148/radiol.13121104"),
+    ("MRI", "2015_Radiology_chemical_shift_MRI_thymic_hyperplasia_vs_tumour",
+     "10.1148/radiol.14132665", None, None,
+     "https://pubs.rsna.org/doi/abs/10.1148/radiol.14132665"),
+    ("MRI", "2018_EurRadiol_DWI_ADC_nonsuppressing_thymus_vs_lymphoma",
+     "10.1007/s00330-017-5142-z", None, None,
+     "https://link.springer.com/article/10.1007/s00330-017-5142-z"),
+    ("CT_vs_MRI", "2019_metaanalysis_CT_vs_MRI_thymic_masses",
+     None, None, "PMC6603368",
+     "https://pmc.ncbi.nlm.nih.gov/articles/PMC6603368"),
+]
+
+UA = {"User-Agent": "Mozilla/5.0 (thymus-papers script)"}
+
+
+def get(url, timeout=30):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(), r.headers.get("Content-Type", "")
+
+
+def doi_from_pmid(pmid):
+    url = ("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+           f"?db=pubmed&id={pmid}&retmode=json")
+    data = json.loads(get(url)[0])
+    for aid in data["result"][pmid].get("articleids", []):
+        if aid["idtype"] == "doi":
+            return aid["value"]
+    return None
+
+
+def oa_pdf_urls(doi, pmcid):
+    urls = []
+    if pmcid:
+        urls.append(f"https://europepmc.org/articles/{pmcid}?pdf=render")
+        urls.append(f"https://www.ncbi.nlm.nih.gov/pmc/articles/{pmcid}/pdf/")
+    if doi:
+        try:
+            q = f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?email={EMAIL}"
+            info = json.loads(get(q)[0])
+            for loc in [info.get("best_oa_location")] + (info.get("oa_locations") or []):
+                if loc and loc.get("url_for_pdf"):
+                    urls.append(loc["url_for_pdf"])
+        except Exception as e:
+            print(f"    (Unpaywall lookup failed: {e})")
+    seen, out = set(), []
+    for u in urls:
+        if u not in seen:
+            seen.add(u); out.append(u)
+    return out
+
+
+def try_download(urls, dest):
+    for u in urls:
+        try:
+            data, ctype = get(u, timeout=60)
+            if data[:4] == b"%PDF":
+                with open(dest, "wb") as fh:
+                    fh.write(data)
+                return u
+        except Exception:
+            pass
+    return None
+
+
+def main():
+    base = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
+    root = os.path.join(base, "thymus_papers")
+    for sub in ("CT", "MRI", "CT_vs_MRI"):
+        os.makedirs(os.path.join(root, sub), exist_ok=True)
+    print(f"Folder: {root}\n")
+
+    got, manual = [], []
+    for sub, name, doi, pmid, pmcid, page in PAPERS:
+        dest = os.path.join(root, sub, name + ".pdf")
+        print(f"[{sub}] {name}")
+        if os.path.exists(dest):
+            print("    already have it\n"); got.append(dest); continue
+        if not doi and pmid:
+            try:
+                doi = doi_from_pmid(pmid)
+                print(f"    DOI from PubMed: {doi}")
+            except Exception as e:
+                print(f"    (PubMed lookup failed: {e})")
+        src = try_download(oa_pdf_urls(doi, pmcid), dest)
+        if src:
+            print(f"    downloaded (open access)\n"); got.append(dest)
+        else:
+            print("    not open access -> opening in browser for manual download\n")
+            manual.append((sub, name, page, doi))
+        time.sleep(1)
+
+    print("=" * 60)
+    print(f"Downloaded automatically: {len(got)}")
+    if manual:
+        print(f"Need your university login: {len(manual)}")
+        print("For each tab that opens, download the PDF and save it as:\n")
+        for sub, name, page, doi in manual:
+            print(f"  {os.path.join(root, sub, name + '.pdf')}")
+            webbrowser.open(f"https://doi.org/{doi}" if doi else page)
+            time.sleep(1)
+        print("\nTip: if a publisher page won't let you in, open it through your "
+              "library's website or VPN, then download.")
+
+
+if __name__ == "__main__":
+    main()
