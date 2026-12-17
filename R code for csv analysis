@@ -1,0 +1,190 @@
+# =====================================================================
+# UK Biobank: fat / muscle IDPs -> one combined table with 44584 IDs
+# Base R only (no extra packages needed)
+# Change the file paths marked "CHANGE" to match your machine.
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# 1. Look inside the data folder
+# ---------------------------------------------------------------------
+root <- "/mnt/brandon03/ukb_23889_csv_gz"            # CHANGE if needed
+
+list.dirs(root, recursive = FALSE)                   # top-level folders
+list.files(root, recursive = TRUE)                   # every file
+
+# Which file types are there?
+table(tools::file_ext(list.files(root, recursive = TRUE)))
+
+
+# ---------------------------------------------------------------------
+# 2. Read a .csv.gz file and look at the data
+# ---------------------------------------------------------------------
+df <- read.csv(file.path(root, "idps", "yourfile.csv.gz"),   # CHANGE file name
+               check.names = FALSE)
+
+dim(df)            # rows and columns
+names(df)          # column names
+head(df)           # first 6 rows
+str(df)            # column types
+summary(df)        # min / max / mean / NAs
+View(df[1:100, 1:20])                            # spreadsheet view of a corner
+grep("25000", names(df), value = TRUE)           # find columns by name
+
+
+# ---------------------------------------------------------------------
+# 3. Search every folder for a column (e.g. age)
+#    Reads only the first line (header) of each file, so it's quick.
+# ---------------------------------------------------------------------
+find_column <- function(root, pattern) {
+  files <- list.files(root, pattern = "\\.(csv|tsv|txt)(\\.gz)?$",
+                      recursive = TRUE, full.names = TRUE)
+  message("Searching ", length(files), " files...")
+
+  results <- lapply(files, function(f) {
+    header <- tryCatch(readLines(f, n = 1, warn = FALSE),
+                       error = function(e) "")
+    if (length(header) == 0) return(NULL)
+    cols <- gsub('"', "", strsplit(header, "[,\t]")[[1]])
+    hits <- grep(pattern, cols, value = TRUE, ignore.case = TRUE)
+    if (length(hits)) data.frame(file = f, column = hits)
+  })
+  do.call(rbind, results)
+}
+
+# Age: 21003 = age at assessment visit, 21022 = age at recruitment
+age_hits <- find_column("/mnt/brandon03", "age|21003|21022")
+age_hits
+write.csv(age_hits, "~/age_locations.csv", row.names = FALSE)
+
+
+# ---------------------------------------------------------------------
+# 4. Load the six tables
+#    Each has: individual_id, instance_id, units, <value column>
+# ---------------------------------------------------------------------
+folder <- "~/my_csvs"                                 # CHANGE
+
+asat         <- read.csv(file.path(folder, "asat.csv"),         check.names = FALSE)
+sat          <- read.csv(file.path(folder, "sat.csv"),          check.names = FALSE)
+vat          <- read.csv(file.path(folder, "vat.csv"),          check.names = FALSE)
+iat          <- read.csv(file.path(folder, "iat.csv"),          check.names = FALSE)
+total_muscle <- read.csv(file.path(folder, "total_muscle.csv"), check.names = FALSE)
+
+# If the ID column has a different name, rename it, e.g.:
+# names(asat)[1] <- "individual_id"
+
+
+# ---------------------------------------------------------------------
+# 5. Keep instance 2 (first imaging visit) only
+#    Without this, people with instance 2 AND 3 rows get duplicated
+#    when the tables are merged.
+# ---------------------------------------------------------------------
+keep_instance_2 <- function(df) df[df$instance_id == 2, ]
+
+asat         <- keep_instance_2(asat)
+sat          <- keep_instance_2(sat)
+vat          <- keep_instance_2(vat)
+iat          <- keep_instance_2(iat)
+total_muscle <- keep_instance_2(total_muscle)
+
+# Each of these should be 0
+sapply(list(asat = asat, sat = sat, vat = vat, iat = iat,
+            total_muscle = total_muscle),
+       function(df) sum(duplicated(df$individual_id)))
+
+
+# ---------------------------------------------------------------------
+# 6. Total fat volume (subcutaneous + visceral + internal)
+#    NOTE: check the data dictionary first. If "internal" fat already
+#    includes visceral fat, adding all three double-counts it.
+# ---------------------------------------------------------------------
+fat <- merge(sat[, c("individual_id", "subcutaneous_fat_volume")],
+             vat[, c("individual_id", "visceral_fat_volume")],
+             by = "individual_id")
+fat <- merge(fat,
+             iat[, c("individual_id", "internal_fat_volume")],
+             by = "individual_id")
+
+fat$total_fat_volume <- fat$subcutaneous_fat_volume +
+                        fat$visceral_fat_volume +
+                        fat$internal_fat_volume
+
+# Keep only the ID and the total (sat/vat/iat are already in their own tables)
+fat <- fat[, c("individual_id", "total_fat_volume")]
+
+
+# ---------------------------------------------------------------------
+# 7. Combine all tables into one
+# ---------------------------------------------------------------------
+dfs <- list(asat = asat, sat = sat, vat = vat, iat = iat,
+            total_muscle = total_muscle, fat = fat)
+
+# Checks: every table has the ID column, and no repeated IDs
+sapply(dfs, function(df) "individual_id" %in% names(df))    # all TRUE
+sapply(dfs, function(df) sum(duplicated(df$individual_id))) # all 0
+
+# Prefix each column with its table name so names don't clash
+dfs <- Map(function(df, nm) {
+  cols <- names(df) != "individual_id"
+  names(df)[cols] <- paste0(nm, "_", names(df)[cols])
+  df
+}, dfs, names(dfs))
+
+combined <- Reduce(function(a, b) merge(a, b, by = "individual_id", all = TRUE),
+                   dfs)
+
+dim(combined)
+sum(duplicated(combined$individual_id))    # should be 0
+write.csv(combined, "~/combined.csv", row.names = FALSE)
+
+
+# ---------------------------------------------------------------------
+# 8. Translate IDs from application 23889 to application 44584
+#    and add the DICOM ID, using the lookup file.
+#    Lookup columns: dicom_id, biobank_id_23889, biobank_id_44584
+#    (IDs there end in _2 / _3 for the instance)
+# ---------------------------------------------------------------------
+lookup <- read.csv("~/23889_44584_dicom_combined.csv",       # CHANGE path
+                   colClasses = "character")
+
+# Instance 2 only, and strip the "_2" so it matches combined$individual_id
+lookup <- lookup[grepl("_2$", lookup$biobank_id_23889), ]
+lookup$id_23889 <- sub("_2$", "", lookup$biobank_id_23889)
+lookup$id_44584 <- sub("_2$", "", lookup$biobank_id_44584)
+
+combined$individual_id <- as.character(combined$individual_id)
+
+translated <- merge(combined,
+                    lookup[, c("id_23889", "id_44584", "dicom_id")],
+                    by.x = "individual_id", by.y = "id_23889",
+                    all.x = TRUE)
+
+# Which 23889 IDs had no match in the lookup?
+translated$individual_id[is.na(translated$id_44584)]
+
+# Replace the 23889 ID with the 44584 ID, put ID + DICOM first
+translated$individual_id <- translated$id_44584
+translated$id_44584 <- NULL
+translated <- translated[, c("individual_id", "dicom_id",
+                             setdiff(names(translated),
+                                     c("individual_id", "dicom_id")))]
+
+# Optional: drop participants with no 44584 ID
+# translated <- translated[!is.na(translated$individual_id), ]
+
+dim(translated)
+sum(duplicated(translated$individual_id[!is.na(translated$individual_id)]))  # 0
+write.csv(translated, "~/combined_44584_dicom.csv", row.names = FALSE)
+
+
+# ---------------------------------------------------------------------
+# 9. (Optional) Send to Google Sheets
+#    Check your UK Biobank access agreement allows this first.
+#    Sheets limit: 10 million cells (rows x columns).
+# ---------------------------------------------------------------------
+# install.packages("googlesheets4")
+# library(googlesheets4)
+# gs4_create("UKB fat and muscle", sheets = list(data = translated))
+#
+# Or: download combined_44584_dicom.csv, then in Google Sheets
+# File -> Import -> Upload.
